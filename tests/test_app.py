@@ -248,6 +248,20 @@ class Records(unittest.TestCase):
                     if attempt == 0:
                         a, b = open_guest(), open_guest()
                         self.assertNotEqual(a, b)
+                        # A stopped first save can leave a file with only the first table.
+                        import sqlite3
+                        def interrupt(db, day):
+                            con = sqlite3.connect(db)
+                            try:
+                                con.execute("CREATE TABLE course(id INTEGER PRIMARY KEY, start TEXT)")
+                            finally:
+                                con.close()
+                            raise sqlite3.OperationalError("interrupted")
+                        with patch.object(server, "init", interrupt):
+                            for cookie in (a, b):
+                                self.assertEqual(call(cookie, dict(type="again", word="run"))[0], 503)
+                        self.assertEqual(call(a)[0], 200)
+                        self.assertEqual(call(b, dict(type="save",word="read",meaning="읽다"))[0], 200)
                         for action in (dict(type="save",word="run",meaning="달리다"),
                                        dict(type="again",word="run"),
                                        dict(type="know",word="wake up"),

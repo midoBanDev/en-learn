@@ -32,6 +32,7 @@ def init(db, day):
     db.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db)) as con, con:
         con.executescript("""
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS course(id INTEGER PRIMARY KEY, start TEXT);
         CREATE TABLE IF NOT EXISTS passed(id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS solved(id INTEGER, step INTEGER, PRIMARY KEY(id,step));
@@ -226,9 +227,13 @@ class Handler(BaseHTTPRequestHandler):
                 if self.server.guests:
                     db, start, token = self.server.guests.lookup(self.headers, day, create=True)
                     # Only allocate a study file when this visitor actually saves progress.
-                    progress = state(db, day) if db.is_file() else dict(
-                        day=day.isoformat(), today=daily_words(start, day),
-                        solved=[], passed=[], done=[], review=[], saved=[])
+                    if db.is_file():
+                        # A file may exist after an interrupted first save. Repair its schema first.
+                        init(db, start)
+                        progress = state(db, day)
+                    else:
+                        progress = dict(day=day.isoformat(), today=daily_words(start, day),
+                                        solved=[], passed=[], done=[], review=[], saved=[])
                 else:
                     progress = state(self.server.db, day)
                 self.reply(200, dict(state=progress, lessons=LESSONS, words=BY_WORD,
@@ -262,8 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(403, {})
                 self.server.guests.check_space()
                 db, start, _ = profile
-                if not db.is_file():
-                    init(db, start)
+                init(db, start)
             change(db, day, obj)
             self.reply(200, state(db, day))
         except (ValueError, RecursionError):
