@@ -211,6 +211,68 @@ class Records(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server.serve(self.db,0,host)
 
+    def test_guest_records(self):
+        import json
+        from http.cookies import SimpleCookie
+
+        def call(cookie=None, action=None):
+            conn = HTTPConnection(*app.server_address, timeout=5)
+            headers = {"Content-Type": "application/json"}
+            if cookie:
+                headers["Cookie"] = cookie
+            if action is None:
+                conn.request("GET", "/api/data", headers=headers)
+            else:
+                conn.request("POST", "/api/change", json.dumps(dict(day=server.today().isoformat(), **action)), headers)
+            r = conn.getresponse()
+            result = r.status, r.getheader("Set-Cookie"), json.loads(r.read())
+            conn.close()
+            return result
+
+        def open_guest():
+            status, header, data = call()
+            self.assertEqual(status, 200)
+            token = SimpleCookie(header)["__Host-enlearn"]
+            self.assertTrue(token["secure"] and token["httponly"])
+            self.assertEqual(token["path"], "/")
+            self.assertFalse(token["domain"])
+            self.assertEqual(token["samesite"], "Lax")
+            self.assertNotIn(token.value, json.dumps(data))
+            return header.split(";")[0]
+
+        for attempt in range(2):
+            with server.serve(self.db, 0, guests=True) as app:
+                thread = Thread(target=app.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    if attempt == 0:
+                        a, b = open_guest(), open_guest()
+                        self.assertNotEqual(a, b)
+                        for action in (dict(type="save",word="run",meaning="달리다"),
+                                       dict(type="again",word="run"),
+                                       dict(type="know",word="wake up"),
+                                       dict(type="answer",index=0,step=0,answer=server.LESSONS[0]["steps"][0]["answer"])):
+                            self.assertEqual(call(a,action)[0],200)
+                        self.assertEqual(call(b,dict(type="save",word="read",meaning="읽다"))[0],200)
+                    for cookie in [None,"__Host-enlearn=../x","__Host-enlearn="+"a"*64]:
+                        self.assertEqual(call(cookie,dict(type="know",word="run"))[0],403)
+                    _, replacement, fresh=call("__Host-enlearn="+"a"*64)
+                    self.assertNotIn("a"*64,replacement)
+                    self.assertFalse(fresh["state"]["saved"])
+                    one=call(a)[2]["state"]
+                    two=call(b)[2]["state"]
+                    self.assertEqual([s["meaning"] for s in one["saved"]],["달리다"])
+                    self.assertEqual([s["meaning"] for s in two["saved"]],["읽다"])
+                    self.assertEqual(one["solved"],[[0,0]])
+                    self.assertEqual(one["review"],["run"])
+                    self.assertEqual(one["done"],["wake up"])
+                    for field in ("solved","review","done"):
+                        self.assertEqual(two[field],[])
+                    self.assertEqual(server.state(self.db,self.day)["saved"],[])
+                finally:
+                    app.shutdown()
+                    thread.join()
+
     def test_steps(self):
         for index, unit in enumerate(server.LESSONS):
             for step,item in enumerate(unit['steps']):

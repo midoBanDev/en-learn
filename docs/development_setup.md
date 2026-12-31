@@ -9,3 +9,9 @@
 Node.js 22와 Chrome을 준비하고 `npm ci --ignore-scripts` 후 `python tools/dev/check.py`를 실행합니다. 자동 검사는 별도 임시 폴더를 사용합니다. 수동 확인에는 `python -m src.server --port 8877 --db .tmp/manual/test.sqlite`를 실행한 뒤 [검증 화면](http://127.0.0.1:8877)을 엽니다.
 
 사전 검색어는 한국어 위키낱말사전에 전송됩니다. 학습용 MP3를 따로 준비한 경우에만 `data/voices`에서 재생합니다. 브라우저 음성은 기기 설정에 따라 온라인 서비스를 쓸 수 있습니다.
+
+## 로그인 없이 브라우저별로 사용하기
+
+`python -m src.server --guests`로 실행하면 브라우저에는 임의의 식별 쿠키만 두고 SQLite 파일을 서버에서 분리합니다. 다른 브라우저를 사용하거나 쿠키를 지우면 새 학습으로 시작합니다. 기록을 백업할 때는 서버를 정지하고 `data/study.sqlite.guests` 폴더 전체를 보관하세요.
+
+외부 접속에는 별도 HTTPS 프록시가 필요합니다. 로컬 주소로만 전달하고 외부 요청 출처를 검증한 뒤 내부 Host와 Origin을 서버에 맞춰야 합니다. 쿠키를 전달하고 응답 캐시를 끄세요. 이 모드는 `--lan`과 함께 사용하지 않습니다.

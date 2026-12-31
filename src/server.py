@@ -1,9 +1,11 @@
-"""Single-learner development server. Keep the database outside web/."""
+"""English study server. Keep the database outside web/."""
 import argparse
 import base64
 from contextlib import closing
 from datetime import datetime, date, timezone, timedelta
 from getpass import getpass
+import hashlib
+import shutil
 import ipaddress
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -44,6 +46,10 @@ def init(db, day):
 
 def deck(con, day):
     start = date.fromisoformat(con.execute("SELECT start FROM course WHERE id=1").fetchone()[0])
+    return daily_words(start, day)
+
+
+def daily_words(start, day):
     offset = (day - start).days % 30 * 13
     return [item["word"] for item in WORDS[offset:offset+13]]
 
@@ -116,15 +122,49 @@ def change(db, day, obj):
             raise ValueError
 
 
+class Guests:
+    """Store only a hash of each random browser token; never use cookie text as a path."""
+    def __init__(self, folder):
+        folder.mkdir(parents=True, exist_ok=True)
+        self.folder = folder
+        self.registry = folder / "visitors.sqlite"
+        with closing(sqlite3.connect(self.registry)) as con, con:
+            con.execute("CREATE TABLE IF NOT EXISTS visitors(key TEXT PRIMARY KEY, start TEXT NOT NULL)")
+
+    def lookup(self, headers, day, create):
+        candidates = [part.strip().partition("=")[2] for line in headers.get_all("Cookie", ())
+                      for part in line.split(";") if part.strip().startswith("__Host-enlearn=")]
+        token = candidates[0] if len(candidates) == 1 else ""
+        row = None
+        with closing(sqlite3.connect(self.registry)) as con, con:
+            if re.fullmatch("[0-9a-f]{64}", token):
+                key = hashlib.sha256(token.encode("ascii")).hexdigest()
+                row = con.execute("SELECT start FROM visitors WHERE key=?", (key,)).fetchone()
+            if not row:
+                if not create:
+                    return None
+                self.check_space()
+                token = secrets.token_hex(32)
+                key = hashlib.sha256(token.encode("ascii")).hexdigest()
+                con.execute("INSERT INTO visitors VALUES (?,?)", (key, day.isoformat()))
+        return self.folder / (key + ".sqlite"), date.fromisoformat(row[0]) if row else day, token
+
+    def check_space(self):
+        if shutil.disk_usage(self.folder).free < 2 * 1024**3:
+            raise sqlite3.OperationalError("Low disk space")
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 12
 
     def log_message(self, *args):
         pass
 
-    def reply(self, status, data, content="application/json", byte_range=None):
+    def reply(self, status, data, content="application/json", byte_range=None, token=None):
         body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
         self.send_response(status)
+        if token:
+            self.send_header("Set-Cookie", f"__Host-enlearn={token}; Path=/; Max-Age=31536000; Secure; HttpOnly; SameSite=Lax")
         if content == "audio/mpeg":
             self.send_header("Accept-Ranges","bytes")
             if byte_range:
@@ -182,9 +222,18 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, (ROOT / "web" / name).read_bytes(), STATIC[name])
         elif name == "api/data":
             try:
-                self.reply(200, dict(state=state(self.server.db, today()), lessons=LESSONS, words=BY_WORD,
-                                     clips=audio.available(self.server.audio)))
-            except sqlite3.Error:
+                day, token = today(), None
+                if self.server.guests:
+                    db, start, token = self.server.guests.lookup(self.headers, day, create=True)
+                    # Only allocate a study file when this visitor actually saves progress.
+                    progress = state(db, day) if db.is_file() else dict(
+                        day=day.isoformat(), today=daily_words(start, day),
+                        solved=[], passed=[], done=[], review=[], saved=[])
+                else:
+                    progress = state(self.server.db, day)
+                self.reply(200, dict(state=progress, lessons=LESSONS, words=BY_WORD,
+                                     clips=audio.available(self.server.audio)), token=token)
+            except (OSError, sqlite3.Error):
                 self.reply(503, {})
         else:
             self.reply(404, {})
@@ -206,22 +255,36 @@ class Handler(BaseHTTPRequestHandler):
             day = today()
             if obj.get("day") != day.isoformat():
                 return self.reply(409, {})
-            change(self.server.db, day, obj)
-            self.reply(200, state(self.server.db, day))
+            db = self.server.db
+            if self.server.guests:
+                profile = self.server.guests.lookup(self.headers, day, create=False)
+                if profile is None:
+                    return self.reply(403, {})
+                self.server.guests.check_space()
+                db, start, _ = profile
+                if not db.is_file():
+                    init(db, start)
+            change(db, day, obj)
+            self.reply(200, state(db, day))
         except (ValueError, RecursionError):
             self.reply(400, {})
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             self.reply(503, {})
 
 
-def serve(db, port, lan=None, password=None):
+def serve(db, port, lan=None, password=None, *, guests=False):
+    if guests and lan:
+        raise ValueError("HTTPS 프록시용 모드는 내부 주소에서만 열 수 있습니다.")
     if lan and not (any(ipaddress.IPv4Address(lan) in ipaddress.ip_network(net)
                         for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
                     and password and len(password) >= 12 and password.isascii()):
         raise ValueError("사설 IPv4와 영문·숫자 등 12자 이상의 전용 암호가 필요합니다.")
-    init(db, today())
+    profiles = Guests(db.parent / (db.name + ".guests")) if guests else None
+    if not guests:
+        init(db, today())
     server = ThreadingHTTPServer((lan or "127.0.0.1", port), Handler)
     server.db = db
+    server.guests = profiles
     server.audio = db.parent / "voices"
     server.auth = b"Basic " + base64.b64encode(("learn:" + password).encode()) if lan else None
     server.hosts = {f"{name}:{server.server_port}" for name in ([lan] if lan else ["localhost", "127.0.0.1"])}
@@ -233,8 +296,9 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", type=Path, default=ROOT.parent / "data" / "study.sqlite")
     parser.add_argument("--lan")
+    parser.add_argument("--guests", action="store_true", help="HTTPS 뒤에서 브라우저별 기록 분리")
     args = parser.parse_args()
-    with serve(args.db, args.port, args.lan, getpass("접속 전용 임시 암호: ") if args.lan else None) as httpd:
+    with serve(args.db, args.port, args.lan, getpass("접속 전용 임시 암호: ") if args.lan else None, guests=args.guests) as httpd:
         print(f"http://{args.lan or '127.0.0.1'}:{httpd.server_port}", flush=True)
         try:
             httpd.serve_forever()

@@ -8,8 +8,8 @@ const path = require("node:path");
 fs.mkdirSync(".tmp/verify",{recursive:true});
 const out = fs.mkdtempSync(".tmp/verify/mobile-");
 let server, url, browser;
-async function start() {
-  server = spawn(process.env.PYTHON || "python", ["-B","-m","src.server","--port","0","--db",path.join(out,"test.db")], {stdio:["ignore","pipe","inherit"]});
+async function start(guests=false) {
+  server = spawn(process.env.PYTHON || "python", ["-B","-m","src.server","--port","0","--db",path.join(out,"test.db"),...(guests?["--guests"]:[])], {stdio:["ignore","pipe","inherit"]});
   url = await Promise.race([once(server.stdout,"data").then(([buf])=>String(buf).trim()),
       once(server,"exit").then(()=>{throw Error("서버 시작 실패")})]);
 }
@@ -188,6 +188,29 @@ async function main(){
   assert.deepEqual(state.done,["wake up"]);
   assert.deepEqual(state.saved.map(x=>x.meaning),["외부 뜻","운영하다"]);
   assert.deepEqual(errors,[]);
+  await stop();
+  await start(true);
+  // Chromium permits Secure cookies on loopback. Two profiles must never share a lesson.
+  const first=await browser.newPage({viewport:{width:390,height:820}});
+  const second=await browser.newPage({viewport:{width:390,height:820}});
+  for(const p of [first,second]){
+    p.setDefaultTimeout(7000);
+    await p.goto(url);
+    await p.getByRole("button",{name:"학습 시작하기"}).waitFor();
+  }
+  await first.getByRole("button",{name:"학습 시작하기"}).click();
+  await first.getByRole("button",{name:"music",exact:true}).click();
+  await first.getByText("정답이에요!",{exact:true}).waitFor();
+  assert.equal(await first.evaluate(()=>document.cookie.includes("__Host-enlearn")),false);
+  await stop();
+  await start(true);
+  await first.goto(url);
+  await second.goto(url);
+  await first.getByRole("button",{name:"학습 이어하기"}).waitFor();
+  await second.getByRole("button",{name:"학습 시작하기"}).waitFor();
+  await first.context().clearCookies();
+  await first.reload();
+  await first.getByRole("button",{name:"학습 시작하기"}).waitFor();
   console.log("모바일 흐름 통과",out);
 }
 main().catch(e=>{console.error(e);process.exitCode=1}).finally(async()=>{await browser?.close();await stop()});
